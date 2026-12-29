@@ -19,6 +19,7 @@ except ImportError:
 
 from .hypopg_service import HypoPGService
 from .sql_driver import SqlDriver
+from .sql_text import quote_ident
 from .user_filter import get_user_filter
 
 logger = logging.getLogger(__name__)
@@ -39,8 +40,8 @@ class IndexRecommendation:
         """Generate the CREATE INDEX statement."""
         if self.create_statement:
             return self.create_statement
-        columns_str = ", ".join(self.columns)
-        return f"CREATE INDEX ON {self.table} USING {self.using} ({columns_str})"
+        columns_str = ", ".join(quote_ident(c) for c in self.columns)
+        return f"CREATE INDEX ON {quote_ident(self.table)} USING {self.using} ({columns_str})"
 
 
 @dataclass

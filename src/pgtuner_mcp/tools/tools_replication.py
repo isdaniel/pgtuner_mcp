@@ -8,6 +8,7 @@ from typing import Any
 from mcp.types import TextContent, Tool
 
 from pgtuner_mcp.services.sql_driver import SqlDriver, get_postgres_version
+from pgtuner_mcp.services.sql_text import quote_literal
 from pgtuner_mcp.tools.toolhandler import ToolHandler
 
 
@@ -210,5 +211,5 @@ class CheckReplicationHealthHandler(ToolHandler):
                 )
                 result["recommendations"].append(
                     f"Connect to database '{r['database']}' and run: "
-                    f"ROLLBACK PREPARED '{r['gid']}'; if confirmed stale"
+                    f"ROLLBACK PREPARED {quote_literal(r['gid'])}; if confirmed stale"
                 )

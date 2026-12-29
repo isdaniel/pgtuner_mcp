@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import shlex
 from typing import Any
 
 from mcp.types import TextContent, Tool
 
 from ..services import SqlDriver
+from ..services.sql_text import quote_qualified
 from .toolhandler import ToolHandler
 
 
@@ -574,7 +576,9 @@ For large tables, consider using pgstattuple_approx instead (use_approx=true).""
 
         table_name = result.get("table_name", "")
         schema = result.get("schema", "public")
-        full_name = f"{schema}.{table_name}"
+        full_name = quote_qualified(schema, table_name)
+        # pg_repack is a shell command: SQL quoting is not enough there.
+        shell_name = shlex.quote(full_name)
 
         # Get key metrics
         dead_percent = tuples.get("dead_tuple_percent", 0) or tuples.get("dead_tuple_percent", 0)
@@ -612,14 +616,14 @@ For large tables, consider using pgstattuple_approx instead (use_approx=true).""
                 f"Strongly recommend one of:\n"
                 f"  - VACUUM FULL {full_name}; (requires exclusive lock)\n"
                 f"  - CLUSTER {full_name} USING <primary_key>; (requires exclusive lock)\n"
-                f"  - pg_repack -t {full_name} (online, no locks)"
+                f"  - pg_repack -t {shell_name} (online, no locks)"
             )
         elif free_percent > 20:
             recommendations.append(
                 f"WARNING: Free space ({free_percent:.1f}%) indicates page fragmentation. "
                 f"Consider during maintenance window:\n"
                 f"  - VACUUM FULL {full_name};\n"
-                f"  - Or use pg_repack for online compaction: pg_repack -t {full_name}"
+                f"  - Or use pg_repack for online compaction: pg_repack -t {shell_name}"
             )
 
         # Rule 3: Tuple percent recommendations (live data density)
@@ -897,7 +901,7 @@ Note: Also supports GIN indexes (pgstatginindex) and Hash indexes (pgstathashind
             },
             "definition": info["definition"],
             "statistics": stats,
-            "recommendations": self._generate_index_recommendations(stats, index_type, info)
+            "recommendations": self._generate_index_recommendations(stats, index_type, info, schema_name)
         }
 
     async def _get_btree_stats(
@@ -1221,7 +1225,8 @@ Note: Also supports GIN indexes (pgstatginindex) and Hash indexes (pgstathashind
         self,
         stats: dict,
         index_type: str,
-        info: dict
+        info: dict,
+        schema: str | None = "public",
     ) -> list[str]:
         """
         Generate recommendations for a single index.
@@ -1239,8 +1244,9 @@ Note: Also supports GIN indexes (pgstatginindex) and Hash indexes (pgstathashind
             bloat_pct = stats.get("estimated_bloat_percent", 0)
             severity = stats.get("bloat_severity", "low")
             index_name = info.get("index_name", "")
-            schema = info.get("schema", "public") if "schema" in info else "public"
-            full_name = f"{schema}.{index_name}" if schema else index_name
+            # `info` is a pg_index row and has no schema; use the schema the
+            # caller analysed instead of silently assuming `public`.
+            full_name = quote_qualified(schema, index_name)
 
             # Rule: avg_leaf_density < 70% = fragmentation
             if avg_density < 50:
@@ -1472,7 +1478,8 @@ Best for: Quick assessment of database bloat and maintenance priorities."""
                 "top_bloated_indexes": index_bloat.get("indexes", []),
                 "maintenance_priority": self._generate_priority_actions(
                     table_bloat.get("tables", []),
-                    index_bloat.get("indexes", [])
+                    index_bloat.get("indexes", []),
+                    schema_name,
                 )
             }
 
@@ -1671,7 +1678,8 @@ Best for: Quick assessment of database bloat and maintenance priorities."""
     def _generate_priority_actions(
         self,
         tables: list[dict],
-        indexes: list[dict]
+        indexes: list[dict],
+        schema: str | None = None,
     ) -> list[dict]:
         """
         Generate prioritized maintenance actions based on bloat analysis.
@@ -1718,10 +1726,11 @@ Best for: Quick assessment of database bloat and maintenance priorities."""
                 priority = "medium" if priority != "high" else priority
 
             if issues:
-                action = f"VACUUM ANALYZE {t['table_name']}"
+                table_ref = quote_qualified(schema, t['table_name'])
+                action = f"VACUUM ANALYZE {table_ref}"
                 alternative = None
                 if priority == "high" or tuple_pct < 70:
-                    alternative = f"VACUUM FULL {t['table_name']} (requires exclusive lock) or pg_repack"
+                    alternative = f"VACUUM FULL {table_ref} (requires exclusive lock) or pg_repack"
 
                 actions.append({
                     "priority": priority,
@@ -1765,7 +1774,7 @@ Best for: Quick assessment of database bloat and maintenance priorities."""
                     "object": i["index_name"],
                     "table": i["table_name"],
                     "issue": "; ".join(issues),
-                    "action": f"REINDEX INDEX CONCURRENTLY {i['index_name']}"
+                    "action": f"REINDEX INDEX CONCURRENTLY {quote_qualified(schema, i['index_name'])}"
                 })
 
         # Sort by priority
