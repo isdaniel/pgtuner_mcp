@@ -10,11 +10,100 @@ import re
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
+from pglast.parser import ParseError, scan
 from psycopg import OperationalError
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 logger = logging.getLogger(__name__)
+
+# pglast's scanner names: ';' is ASCII_59; comments are tokens of their own.
+_SEMICOLON_TOKEN = "ASCII_59"
+_COMMENT_TOKENS = frozenset({"SQL_COMMENT", "C_COMMENT"})
+
+
+def ensure_single_statement(sql: str) -> None:
+    """Raise ValueError unless ``sql`` is exactly one SQL statement.
+
+    A parameter-less query is sent with the simple query protocol, which
+    accepts several ``;``-separated statements in one string, so caller text
+    that is interpolated into a query must be checked before it is sent.
+
+    Statements are counted from the token stream of the PostgreSQL lexer
+    (libpg_query via pglast), so semicolons inside string literals, dollar
+    quotes, quoted identifiers and comments are not separators, exactly as the
+    server sees them. Only the lexer is used on purpose: ``pglast.parse_sql``
+    recurses natively and can overflow the C stack on very long left-deep
+    input. A syntax error is not
+    this function's business (the server reports it); text the lexer itself
+    rejects (unterminated quote / comment) is refused. The lexer assumes
+    ``standard_conforming_strings=on``, which the pool enforces for every
+    connection (see :func:`_build_pg_options`).
+
+    Raises:
+        ValueError: if the text is empty, cannot be tokenised, or holds more
+            than one statement.
+    """
+    try:
+        tokens = scan(sql)
+    except ParseError as e:
+        raise ValueError(
+            f"Query must be exactly one valid SQL statement; it could not be tokenised: {e}"
+        ) from e
+
+    statements = 0
+    in_statement = False
+    for token in tokens:
+        if token.name in _COMMENT_TOKENS:
+            continue
+        if token.name == _SEMICOLON_TOKEN:
+            in_statement = False
+        elif not in_statement:
+            statements += 1
+            in_statement = True
+
+    if statements != 1:
+        raise ValueError(
+            f"Query must contain exactly one SQL statement, found {statements}. "
+            "Multiple statements are not allowed."
+        )
+
+
+# --- secret masking ---------------------------------------------------------
+# libpq key/value pair (`password=...`, `db_password=...`, `PGPASSWORD=...`,
+# `sslpassword=...`), URI query parameter, or `--password=...` flag.
+#  * quoted value: may hold spaces and doubled quotes; whitespace around '=' is fine
+#  * unquoted value: must follow '=' directly and must not look like a bind
+#    parameter, so SQL such as `WHERE password = $2` or `password = "col"` is
+#    left alone.
+_KEY_VALUE_SECRET = re.compile(
+    r"(\b\w*password\s*=\s*)'(?:[^'\\]|\\.|'')*'"
+    r"|(\b\w*password=)(?![$%?\s'\"])[^\s&'\"]+",
+    re.IGNORECASE,
+)
+
+# SQL `... PASSWORD '<literal>'` (CREATE/ALTER ROLE, USER MAPPING options, ...).
+# Literal forms: '..', E'..', $tag$..$tag$; whitespace and comments may sit
+# between the keyword and the literal. pg_stat_statements keeps utility
+# statements verbatim, constants included.
+_SQL_PASSWORD_LITERAL = re.compile(
+    # Every sub-pattern is unambiguous (no `.*?` that can stretch across a
+    # closing delimiter) and the dollar-quoted body is bounded, so crafted text
+    # cannot make this backtrack quadratically or worse.
+    r"(\bpassword(?:\s|/\*(?:[^*]|\*(?!/))*\*/|--[^\n]*\n)+)"
+    r"(?:[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|(\$\w*\$).{0,512}?\2)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# A connection URI embedded in text. Stops at whitespace and quotes so it does
+# not swallow the `')` that closes e.g. dblink_connect('postgresql://...').
+_URI_IN_TEXT = re.compile(r"""postgres(?:ql)?://[^\s'"`<>]+""")
+
+
+def _mask_key_value(match: re.Match[str]) -> str:
+    if match.group(1):
+        return match.group(1) + "'****'"
+    return match.group(2) + "****"
 
 
 def obfuscate_password(connection_string: str | None) -> str | None:
@@ -37,10 +126,40 @@ def obfuscate_password(connection_string: str | None) -> str | None:
             netloc = f"{parsed.username}:****@{parsed.hostname}"
             if parsed.port:
                 netloc += f":{parsed.port}"
-            return urlunparse(parsed._replace(netloc=netloc))
-        return connection_string
+            result = urlunparse(parsed._replace(netloc=netloc))
+        else:
+            result = connection_string
+        # `?password=...` and libpq `host=... password=...` forms
+        return _KEY_VALUE_SECRET.sub(_mask_key_value, result)
     except Exception:
         return "****"
+
+
+# SQLSTATEs that mean the *connection/server* is going away rather than that a
+# single statement failed: class 08 (connection exception) is matched by prefix,
+# plus the three class-57 shutdown states. 57014 (query_canceled) is a statement
+# timeout and is deliberately not listed.
+_CONNECTION_LOSS_SQLSTATES = frozenset({
+    "57P01",  # admin_shutdown
+    "57P02",  # crash_shutdown
+    "57P03",  # cannot_connect_now
+    "57P04",  # database_dropped
+    "57P05",  # idle_session_timeout
+})
+
+
+def _is_connection_level_error(exc: BaseException) -> bool:
+    """True if ``exc`` means the pooled connection can no longer be trusted.
+
+    Errors the server reported for one statement (``QueryCanceled``,
+    ``LockNotAvailable``, ``DeadlockDetected``...) carry a SQLSTATE and leave
+    the connection healthy. Anything without a SQLSTATE (OSError, libpq-level
+    failures, ``PoolTimeout``) is treated as a connection problem.
+    """
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not sqlstate:
+        return True
+    return sqlstate.startswith("08") or sqlstate in _CONNECTION_LOSS_SQLSTATES
 
 
 def _build_pg_options() -> str:
@@ -59,23 +178,85 @@ def _build_pg_options() -> str:
     return (
         f"-c statement_timeout={stmt} "
         f"-c idle_in_transaction_session_timeout={idle} "
-        f"-c lock_timeout={lock}"
+        f"-c lock_timeout={lock} "
+        # ensure_single_statement() counts statements with a lexer that assumes
+        # standard string literals; make the server lex the same way even when
+        # a legacy server/database/role default has this off.
+        f"-c standard_conforming_strings=on"
     )
 
 
 def scrub_connection_uris(text: str | None) -> str | None:
-    """Replace any embedded connection URI password with `****`.
+    """Replace any password in ``text`` with `****`.
 
     Unlike obfuscate_password(), this handles strings that contain a URI
-    embedded in surrounding text (error messages, log lines, etc.).
+    embedded in surrounding text (error messages, log lines, etc.). It also
+    masks libpq ``password=`` pairs and SQL ``PASSWORD '...'`` literals, which
+    appear in error text, pg_stat_statements and replication settings.
     """
     if not text:
         return text
-    return re.sub(
-        r"postgres(?:ql)?://[^\s]+",
-        lambda m: obfuscate_password(m.group(0)) or "****",
-        text,
-    )
+    text = _URI_IN_TEXT.sub(lambda m: obfuscate_password(m.group(0)) or "****", text)
+    text = _KEY_VALUE_SECRET.sub(_mask_key_value, text)
+    return _SQL_PASSWORD_LITERAL.sub(r"\1'****'", text)
+
+
+def scrub_data(value: Any) -> Any:
+    """Return ``value`` with every string inside it passed through the scrubber.
+
+    Scrubbing the *values* (not the serialised JSON text) cannot break the
+    JSON structure, whatever the masked text looks like.
+    """
+    if isinstance(value, str):
+        return scrub_connection_uris(value)
+    if isinstance(value, dict):
+        return {k: scrub_data(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_data(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(scrub_data(v) for v in value)
+    return value
+
+
+class _SecretScrubFilter(logging.Filter):
+    """Mask passwords in a log record (message and traceback) before it is formatted."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            trace = None
+            if record.exc_info and record.exc_info[0] is not None:
+                trace = logging.Formatter().formatException(record.exc_info)
+            elif record.exc_text:
+                trace = record.exc_text
+        except Exception:
+            return True
+        clean_message = scrub_connection_uris(message)
+        clean_trace = scrub_connection_uris(trace) if trace else None
+        if clean_message != message or clean_trace != trace:
+            record.msg, record.args = clean_message, ()
+            if trace:
+                record.exc_info, record.exc_text = None, clean_trace
+        return True
+
+
+def install_log_scrubbing() -> None:
+    """Attach the scrubber to the log pipeline.
+
+    * every handler on the root logger, so records from any logger in this
+      process are covered (call it again after ``logging.basicConfig()``);
+    * the loggers that can see connection errors even before logging is
+      configured: psycopg_pool logs libpq's raw error text on every failed
+      retry, and for a malformed DSN that text contains the password.
+    """
+    targets: list[logging.Filterer] = [logging.getLogger(n) for n in ("psycopg.pool", "pgtuner_mcp", __name__)]
+    targets += logging.getLogger().handlers
+    for target in targets:
+        if not any(isinstance(f, _SecretScrubFilter) for f in target.filters):
+            target.addFilter(_SecretScrubFilter())
+
+
+install_log_scrubbing()
 
 
 class DbConnPool:
@@ -155,7 +336,9 @@ class DbConnPool:
             # Clean up failed pool
             await self.close()
 
-            raise ValueError(f"Connection attempt failed: {obfuscate_password(str(e))}") from e
+            # `from None`: the chained exception would print libpq's raw text
+            # (which echoes the whole DSN for a malformed one) in the traceback.
+            raise ValueError(f"Connection attempt failed: {scrub_connection_uris(str(e))}") from None
 
     async def close(self) -> None:
         """Close the connection pool."""
@@ -233,9 +416,22 @@ class SqlDriver:
             List of dictionaries representing rows or None for non-SELECT queries
 
         Raises:
-            ValueError: If pool is not connected and reconnection fails
+            ValueError: If pool is not connected and reconnection fails, or if a
+                read-only query without parameters is not exactly one statement
             Exception: If query execution fails
         """
+        # Parameter-less text is sent with the simple query protocol, which
+        # accepts several statements in one string. Require exactly one
+        # *before* a connection is taken or a transaction is opened. (With
+        # params psycopg uses the extended protocol, which the server limits to
+        # one statement.)
+        if force_readonly and not params:
+            try:
+                ensure_single_statement(query)
+            except ValueError as e:
+                logger.warning(f"Rejected read-only query ({query[:100]!r}...): {e}")
+                raise
+
         # Attempt reconnection if pool is invalid
         if not self.pool.pool or not self.pool.is_valid:
             logger.warning("Pool not connected, attempting to reconnect...")
@@ -253,6 +449,13 @@ class SqlDriver:
                     connection, query, params, force_readonly
                 )
         except (ConnectionError, OSError, TimeoutError, OperationalError, PoolTimeout) as e:
+            if not _is_connection_level_error(e):
+                # The server answered and rejected *this statement* (statement /
+                # lock timeout, deadlock, serialization failure, ...). The
+                # connection is healthy: do not tear the shared pool down, that
+                # would fail every concurrent caller.
+                logger.error(f"Error executing query: {e}")
+                raise
             self.pool._is_valid = False
             self.pool._set_last_error(str(e))
             logger.error(f"Connection error, marking pool as invalid: {e}")
@@ -327,7 +530,7 @@ class SqlDriver:
                 except Exception as rollback_error:
                     logger.error(f"Error rolling back transaction: {rollback_error}")
 
-            logger.error(f"Error executing query ({query[:100]}...): {e}")
+            logger.error(f"Error executing query ({query[:100]!r}...): {e}")
             raise
 
 

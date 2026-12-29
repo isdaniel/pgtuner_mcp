@@ -8,6 +8,8 @@ from typing import Any
 
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from ..services.sql_driver import scrub_connection_uris, scrub_data
+
 
 class ToolHandler(ABC):
     """
@@ -147,7 +149,7 @@ class ToolHandler(ABC):
         Returns:
             Sequence[TextContent]: Error message as text content
         """
-        return [TextContent(type="text", text=f"Error: {str(error)}")]
+        return [TextContent(type="text", text=scrub_connection_uris(f"Error: {str(error)}"))]
 
     def format_result(self, result: str) -> Sequence[TextContent]:
         """
@@ -159,7 +161,7 @@ class ToolHandler(ABC):
         Returns:
             Sequence[TextContent]: Result as text content
         """
-        return [TextContent(type="text", text=result)]
+        return [TextContent(type="text", text=scrub_connection_uris(result))]
 
     def format_json_result(self, data: Any) -> Sequence[TextContent]:
         """
@@ -172,4 +174,8 @@ class ToolHandler(ABC):
             Sequence[TextContent]: JSON-formatted text content
         """
         import json
-        return [TextContent(type="text", text=json.dumps(data, indent=2, default=str))]
+        # Statement text from pg_stat_statements / pg_stat_activity and
+        # settings such as primary_conninfo can carry passwords. Mask the
+        # string *values* (not the serialised text) so the JSON stays valid.
+        text = json.dumps(scrub_data(data), indent=2, default=str)
+        return [TextContent(type="text", text=text)]
