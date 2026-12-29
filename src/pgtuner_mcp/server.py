@@ -11,11 +11,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
+import ipaddress
 import logging
 import os
 import sys
 import traceback
 import re
+import socket
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
@@ -41,9 +44,10 @@ try:
     import uvicorn
     from mcp.server.sse import SseServerTransport
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
     from starlette.middleware.cors import CORSMiddleware
-    from starlette.requests import Request
+    from starlette.responses import Response
     from starlette.routing import Mount, Route
     HTTP_AVAILABLE = True
 except ImportError:
@@ -51,6 +55,7 @@ except ImportError:
 
 # Import tool handlers
 from .services import DbConnPool, HypoPGService, IndexAdvisor, SqlDriver, get_user_filter
+from .services.sql_driver import install_log_scrubbing, scrub_data
 from .tools.toolhandler import ToolHandler
 from .tools.tools_bloat import (
     DatabaseBloatSummaryToolHandler,
@@ -90,6 +95,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
+# basicConfig() has just created the root handler; mask passwords in everything it writes.
+install_log_scrubbing()
 logger = logging.getLogger("pgtuner_mcp")
 
 # Create the MCP server instance
@@ -239,13 +246,166 @@ def _scrub_error_text(text: str) -> str:
     return scrub_connection_uris(text) or text
 
 
-def create_starlette_app(mcp_server: Server, *, debug: bool = False) -> Starlette:
+def _scrub_resource(text: str) -> str:
+    """Mask passwords in a JSON resource built from database content.
+
+    Statement text (pg_stat_statements) and settings such as primary_conninfo
+    can carry them. The string values are masked, not the serialised text, so
+    the JSON stays valid.
+    """
+    try:
+        return json.dumps(scrub_data(json.loads(text)), indent=2, default=str)
+    except ValueError:  # not JSON: fall back to plain-text scrubbing
+        return _scrub_error_text(text)
+
+
+def _is_loopback(host: str) -> bool:
+    """True if ``host`` only accepts connections from this machine."""
+    host = host.strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    try:  # shorthand IPv4 such as "127.1", which the OS resolver accepts too
+        return ipaddress.ip_address(socket.inet_aton(host)).is_loopback
+    except OSError:
+        return False
+
+
+def _resolve_auth_token() -> str | None:
+    """Bearer token for the HTTP transports, from ``PGTUNER_AUTH_TOKEN``.
+
+    Read from the environment only: a command-line value would be visible to
+    every local user in the process list.
+    """
+    token = os.environ.get("PGTUNER_AUTH_TOKEN", "").strip()
+    if token and len(token) < 16:
+        logger.warning("PGTUNER_AUTH_TOKEN is shorter than 16 characters; use a long random value")
+    return token or None
+
+
+def _warn_if_exposed(host: str, auth_token: str | None) -> None:
+    """Tell the operator when the HTTP endpoint is reachable and unauthenticated."""
+    if not _is_loopback(host) and not auth_token:
+        logger.warning(
+            "HTTP transport is listening on %s without authentication: anyone who can reach "
+            "this port can run every tool with the database role's rights. Set "
+            "PGTUNER_AUTH_TOKEN (clients then send 'Authorization: Bearer <token>'), "
+            "bind to 127.0.0.1, or restrict access at the network level.",
+            host,
+        )
+
+
+def _resolve_transport_security(host: str | None) -> TransportSecuritySettings | None:
+    """Host / Origin validation (DNS-rebinding protection) for the MCP transports.
+
+    The MCP SDK leaves this off unless asked. Without it a web page can reach a
+    server bound to localhost by pointing its own hostname at 127.0.0.1.
+
+    * Loopback bind: only loopback Host / Origin values are accepted, plus any
+      names listed in ``PGTUNER_ALLOWED_HOSTS`` and ``PGTUNER_CORS_ALLOW_ORIGINS``.
+    * Non-loopback bind: the server cannot know its public hostnames, so Host
+      validation is only enabled when ``PGTUNER_ALLOWED_HOSTS`` lists them;
+      protect such deployments with ``PGTUNER_AUTH_TOKEN``.
+    * ``host=None`` (callers that predate this option): unchanged behaviour.
+    """
+    if host is None:
+        return None
+
+    extra_hosts = [h.strip() for h in os.environ.get("PGTUNER_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    loopback = _is_loopback(host)
+    if not loopback and not extra_hosts:
+        return None
+
+    cors_origins = [o.strip() for o in os.environ.get("PGTUNER_CORS_ALLOW_ORIGINS", "").split(",") if o.strip()]
+    if "*" in cors_origins:
+        # The SDK cannot express "any origin", so Origin validation cannot be
+        # combined with a wildcard CORS policy the operator asked for.
+        logger.warning("PGTUNER_CORS_ALLOW_ORIGINS contains '*': DNS-rebinding protection is disabled")
+        return None
+
+    hosts: list[str] = []
+    origins: list[str] = []
+    if loopback:
+        names = ["127.0.0.1", "localhost", "[::1]"]
+        # Any other loopback address the operator bound to (127.0.0.2, ...)
+        # is a legitimate Host value too.
+        bind = host.strip().strip("[]")
+        bind_name = f"[{bind}]" if ":" in bind else bind
+        if bind_name not in names:
+            names.append(bind_name)
+        for name in names:
+            hosts += [name, f"{name}:*"]
+            origins += [f"http://{name}", f"http://{name}:*", f"https://{name}", f"https://{name}:*"]
+    for name in extra_hosts:
+        has_port = ":" in name
+        hosts += [name] if has_port else [name, f"{name}:*"]
+        origins += [f"http://{name}", f"https://{name}"]
+        if not has_port:
+            origins += [f"http://{name}:*", f"https://{name}:*"]
+    origins += cors_origins
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
+
+
+class BearerAuthMiddleware:
+    """Require ``Authorization: Bearer <token>`` on every HTTP request.
+
+    Pure ASGI (not ``BaseHTTPMiddleware``) so it does not buffer the SSE /
+    streamable-HTTP response streams.
+    """
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._token = token.encode("utf-8")
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            # This server has no websocket routes; never hand such a scope to
+            # the application unauthenticated.
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+
+        header = b""
+        for key, value in scope.get("headers", []):
+            if key == b"authorization":
+                header = value
+                break
+        scheme, _, supplied = header.partition(b" ")
+        if scheme.lower() == b"bearer" and hmac.compare_digest(supplied.strip(), self._token):
+            await self.app(scope, receive, send)
+            return
+
+        response = Response("Unauthorized", status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        await response(scope, receive, send)
+
+
+def create_starlette_app(
+    mcp_server: Server,
+    *,
+    debug: bool = False,
+    host: str | None = None,
+    auth_token: str | None = None,
+) -> Starlette:
     """
     Create a Starlette application that can serve the provided mcp server with SSE.
 
     Args:
         mcp_server: The MCP server instance
         debug: Whether to enable debug mode
+        host: Address the server is bound to; enables Host/Origin validation
+            (see ``_resolve_transport_security``)
+        auth_token: If set, every request must carry ``Authorization: Bearer <token>``
 
     Returns:
         Starlette application instance
@@ -253,33 +413,51 @@ def create_starlette_app(mcp_server: Server, *, debug: bool = False) -> Starlett
     if not HTTP_AVAILABLE:
         raise RuntimeError("HTTP dependencies not available. Install with: pip install starlette uvicorn")
 
-    sse = SseServerTransport("/messages/")
+    sse = SseServerTransport("/messages/", security_settings=_resolve_transport_security(host))
 
-    async def handle_sse(request: Request) -> None:
-        async with sse.connect_sse(
-                request.scope,
-                request.receive,
-                request._send,
-        ) as (read_stream, write_stream):
-            await mcp_server.run(
-                read_stream,
-                write_stream,
-                mcp_server.create_initialization_options(),
-            )
+    class SseEndpoint:
+        """ASGI endpoint: connect_sse writes the response itself."""
+
+        async def __call__(self, scope, receive, send) -> None:
+            try:
+                async with sse.connect_sse(scope, receive, send) as (read_stream, write_stream):
+                    await mcp_server.run(
+                        read_stream,
+                        write_stream,
+                        mcp_server.create_initialization_options(),
+                    )
+            except ValueError as e:
+                # On a failed Host/Origin check connect_sse has already answered
+                # (421 / 403) and then raises; nothing more to send.
+                if str(e) != "Request validation failed":
+                    raise
+                logger.warning("Rejected SSE connection: invalid Host or Origin header")
 
     app = Starlette(
         debug=debug,
         routes=[
-            Route("/sse", endpoint=handle_sse),
+            Route("/sse", endpoint=SseEndpoint(), methods=["GET"]),
             Mount("/messages/", app=sse.handle_post_message),
         ],
     )
+    # Auth first, CORS last: Starlette makes the last-added middleware the
+    # outermost, so browser preflights (which carry no credentials) are
+    # answered by CORS before they reach the auth check.
+    if auth_token:
+        app.add_middleware(BearerAuthMiddleware, token=auth_token)
     cors = _resolve_cors_config()
     app.add_middleware(CORSMiddleware, **cors)
     return app
 
 
-def create_streamable_http_app(mcp_server: Server, *, debug: bool = False, stateless: bool = False) -> Starlette:
+def create_streamable_http_app(
+    mcp_server: Server,
+    *,
+    debug: bool = False,
+    stateless: bool = False,
+    host: str | None = None,
+    auth_token: str | None = None,
+) -> Starlette:
     """
     Create a Starlette application with StreamableHTTPSessionManager.
     Implements the MCP Streamable HTTP protocol with a single /mcp endpoint.
@@ -288,6 +466,9 @@ def create_streamable_http_app(mcp_server: Server, *, debug: bool = False, state
         mcp_server: The MCP server instance
         debug: Whether to enable debug mode
         stateless: If True, creates a fresh transport for each request with no session tracking
+        host: Address the server is bound to; enables Host/Origin validation
+            (see ``_resolve_transport_security``)
+        auth_token: If set, every request must carry ``Authorization: Bearer <token>``
 
     Returns:
         Starlette application instance
@@ -301,6 +482,7 @@ def create_streamable_http_app(mcp_server: Server, *, debug: bool = False, state
         event_store=None,  # No event store for now (no resumability)
         json_response=False,
         stateless=stateless,
+        security_settings=_resolve_transport_security(host),
     )
 
     class StreamableHTTPRoute:
@@ -327,7 +509,9 @@ def create_streamable_http_app(mcp_server: Server, *, debug: bool = False, state
         lifespan=lifespan,
     )
 
-    # Add CORS middleware
+    # Add middleware (auth first, CORS last so CORS is outermost - see above)
+    if auth_token:
+        starlette_app.add_middleware(BearerAuthMiddleware, token=auth_token)
     cors = _resolve_cors_config()
     starlette_app.add_middleware(CORSMiddleware, **cors)
 
@@ -878,31 +1062,31 @@ async def read_resource(uri: str) -> str:
     match = re.match(r"pgtuner://table/([^/]+)/([^/]+)/stats", uri_str)
     if match:
         schema, table_name = match.groups()
-        return await _get_table_stats_resource(schema, table_name)
+        return _scrub_resource(await _get_table_stats_resource(schema, table_name))
 
     # Table indexes: pgtuner://table/{schema}/{table_name}/indexes
     match = re.match(r"pgtuner://table/([^/]+)/([^/]+)/indexes", uri_str)
     if match:
         schema, table_name = match.groups()
-        return await _get_table_indexes_resource(schema, table_name)
+        return _scrub_resource(await _get_table_indexes_resource(schema, table_name))
 
     # Query statistics: pgtuner://query/{query_hash}/stats
     match = re.match(r"pgtuner://query/([^/]+)/stats", uri_str)
     if match:
         query_hash = match.group(1)
-        return await _get_query_stats_resource(query_hash)
+        return _scrub_resource(await _get_query_stats_resource(query_hash))
 
     # PostgreSQL settings: pgtuner://settings/{category}
     match = re.match(r"pgtuner://settings/([^/]+)", uri_str)
     if match:
         category = match.group(1)
-        return await _get_settings_resource(category)
+        return _scrub_resource(await _get_settings_resource(category))
 
     # Health check: pgtuner://health/{check_type}
     match = re.match(r"pgtuner://health/([^/]+)", uri_str)
     if match:
         check_type = match.group(1)
-        return await _get_health_resource(check_type)
+        return _scrub_resource(await _get_health_resource(check_type))
 
     raise ValueError(f"Unknown resource: {uri}")
 
@@ -1075,7 +1259,7 @@ async def _get_query_stats_resource(query_hash: str) -> str:
     except Exception as e:
         return json.dumps({
             "error": "pg_stat_statements extension may not be installed or enabled",
-            "details": str(e)
+            "details": _scrub_error_text(str(e))
         }, indent=2)
 
     if not result:
@@ -1703,12 +1887,8 @@ async def cleanup_db_pool() -> None:
         logger.info("Database connection pool closed")
 
 
-async def main():
-    """
-    Main entry point for the pgtuner_mcp server.
-    Supports both stdio and SSE modes based on command line arguments.
-    """
-    # Parse command line arguments
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Command line interface of the server."""
     parser = argparse.ArgumentParser(
         description='pgtuner_mcp: PostgreSQL MCP Performance Tuning Server - supports stdio, SSE, and streamable-http modes'
     )
@@ -1720,8 +1900,12 @@ async def main():
     )
     parser.add_argument(
         '--host',
-        default='0.0.0.0',
-        help='Host to bind to (HTTP modes only, default: 0.0.0.0)'
+        default=os.environ.get("PGTUNER_HOST") or "127.0.0.1",
+        # An empty value would make uvicorn bind every interface.
+        type=lambda value: value.strip() or "127.0.0.1",
+        help='Host to bind to (HTTP modes only, default: 127.0.0.1, or PGTUNER_HOST). '
+             'Binding a non-loopback address exposes every tool to the network: '
+             'set PGTUNER_AUTH_TOKEN as well.'
     )
     parser.add_argument(
         '--port',
@@ -1744,8 +1928,15 @@ async def main():
         default=None,
         help='PostgreSQL connection URL (or use DATABASE_URI env var)'
     )
+    return parser
 
-    args = parser.parse_args()
+
+async def main():
+    """
+    Main entry point for the pgtuner_mcp server.
+    Supports both stdio and SSE modes based on command line arguments.
+    """
+    args = _build_arg_parser().parse_args()
 
     # Get port from environment variable or command line argument, or default to 8080
     port = args.port if args.port is not None else int(os.environ.get("PORT", 8080))
@@ -1786,7 +1977,7 @@ async def main():
         await cleanup_db_pool()
 
 
-async def run_server(mode: str, host: str = "0.0.0.0", port: int = 8080, debug: bool = False, stateless: bool = False):
+async def run_server(mode: str, host: str = "127.0.0.1", port: int = 8080, debug: bool = False, stateless: bool = False):
     """
     Unified server runner that supports stdio, SSE, and streamable-http modes.
 
@@ -1819,8 +2010,11 @@ async def run_server(mode: str, host: str = "0.0.0.0", port: int = 8080, debug: 
         logger.info(f"Starting SSE server on {host}:{port}...")
         logger.info(f"Endpoints: http://{host}:{port}/sse, http://{host}:{port}/messages/")
 
+        auth_token = _resolve_auth_token()
+        _warn_if_exposed(host, auth_token)
+
         # Create Starlette app with SSE transport
-        starlette_app = create_starlette_app(app, debug=debug)
+        starlette_app = create_starlette_app(app, debug=debug, host=host, auth_token=auth_token)
 
         # Configure uvicorn
         config = uvicorn.Config(
@@ -1845,8 +2039,13 @@ async def run_server(mode: str, host: str = "0.0.0.0", port: int = 8080, debug: 
         logger.info(f"Starting Streamable HTTP server ({mode_desc}) on {host}:{port}...")
         logger.info(f"Endpoint: http://{host}:{port}/mcp")
 
+        auth_token = _resolve_auth_token()
+        _warn_if_exposed(host, auth_token)
+
         # Create Starlette app with Streamable HTTP transport
-        starlette_app = create_streamable_http_app(app, debug=debug, stateless=stateless)
+        starlette_app = create_streamable_http_app(
+            app, debug=debug, stateless=stateless, host=host, auth_token=auth_token
+        )
 
         # Configure uvicorn
         config = uvicorn.Config(

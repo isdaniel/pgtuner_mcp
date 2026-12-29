@@ -95,6 +95,9 @@ pip install -e .
 | `PGTUNER_IDLE_TXN_TIMEOUT_MS` | Idle-in-txn timeout in ms (default 60000) | No |
 | `PGTUNER_LOCK_TIMEOUT_MS` | Lock timeout in ms (default 5000) | No |
 | `PGTUNER_CORS_ALLOW_ORIGINS` | Comma-separated CORS allowlist; `*` for all | No |
+| `PGTUNER_HOST` | Bind address for HTTP modes (default `127.0.0.1`) | No |
+| `PGTUNER_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on HTTP modes | No |
+| `PGTUNER_ALLOWED_HOSTS` | Extra `Host` values accepted by Host/Origin validation | No |
 | `PGTUNER_LINT_DISABLED_RULES` | Comma-separated rule IDs to disable in linter | No |
 
 **Connection String Format:** `postgresql://user:password@host:port/database`
@@ -278,7 +281,31 @@ Or Streamable HTTP Mode
 
 ## Security Hardening
 
-`pgtuner_mcp` HTTP modes (`sse`, `streamable-http`) do **not** include authentication. They are safe for local-only use; for any networked deployment you MUST front them with a reverse proxy that handles auth and TLS.
+### HTTP transports (`sse`, `streamable-http`)
+
+Every tool runs with the database role's rights, so anyone who can reach the HTTP port can use them. By default the server therefore:
+
+* **listens on `127.0.0.1` only** (`--host` / `PGTUNER_HOST` to change it). Inside the provided `Dockerfile` it listens on all container interfaces: publish the port on loopback (`-p 127.0.0.1:8080:8080`) **and** set `PGTUNER_ALLOWED_HOSTS=localhost,127.0.0.1` (without it Host/Origin validation is off, because a non-loopback bind cannot know its own hostnames), unless you add authentication.
+* **rejects foreign `Host` / `Origin` headers** on a loopback bind (DNS-rebinding protection), so a web page cannot reach a localhost server through a hostile DNS name.
+* **logs a warning** when bound to a non-loopback address without a token.
+
+To expose the server beyond the local machine, set a bearer token and (recommended) terminate TLS in a reverse proxy:
+
+```bash
+export PGTUNER_AUTH_TOKEN="$(openssl rand -hex 32)"
+python -m pgtuner_mcp --mode streamable-http --host 0.0.0.0 --port 8080
+# clients send:  Authorization: Bearer <token>
+```
+
+| Env | Default | Effect |
+|---|---|---|
+| `PGTUNER_HOST` | `127.0.0.1` | Bind address (HTTP modes). `--host` overrides it. |
+| `PGTUNER_AUTH_TOKEN` | (unset = no authentication) | If set, every HTTP request must carry `Authorization: Bearer <token>`. Environment only - a command-line value would be visible in the process list. |
+| `PGTUNER_ALLOWED_HOSTS` | (unset) | Comma-separated `Host` values accepted in addition to loopback. On a non-loopback bind, Host validation is only enabled when this is set (the server cannot know its public names). |
+
+### What a tool call can and cannot do
+
+Queries run in a `READ ONLY` transaction that is always rolled back, and caller-supplied SQL (`analyze_query`, `explain_with_indexes`, `manage_hypothetical_indexes`) must be **exactly one statement**. `READ ONLY` stops writes; it does **not** stop side-effecting functions that a `SELECT` can call (`pg_terminate_backend`, `pg_advisory_lock`, `dblink_exec`, ...), and `EXPLAIN ANALYZE` executes the statement. Treat `analyze_query` and `explain_with_indexes` as able to run any function the role may call, and **connect with a least-privilege monitoring role** (for example `pg_monitor`, no `CREATE`, not a superuser). Passwords in statement text (`pg_stat_statements`), `primary_conninfo`, connection errors and logs are masked with `****`.
 
 ### Connection-level safeguards (built in)
 
@@ -338,7 +365,7 @@ python -m pgtuner_mcp --mode stdio
 The SSE (Server-Sent Events) mode provides a web-based transport for MCP communication. It's useful for web applications and clients that need HTTP-based communication.
 
 ```bash
-# Start SSE server on default host/port (0.0.0.0:8080)
+# Start SSE server on default host/port (127.0.0.1:8080)
 python -m pgtuner_mcp --mode sse
 
 # Specify custom host and port
@@ -670,18 +697,26 @@ for stmt in unused["recommendations"]:
 ```bash
 docker pull  dog830228/pgtuner_mcp
 
+# Ports are published on loopback only, and PGTUNER_ALLOWED_HOSTS turns on Host/Origin
+# validation (inside the image the server listens on all container interfaces, so it cannot
+# tell by itself which names are legitimate). To expose the server on the network instead,
+# drop PGTUNER_ALLOWED_HOSTS (or list your hostnames), add
+# `-e PGTUNER_AUTH_TOKEN=<long random value>` and publish with `-p 8080:8080`.
 # Streamable HTTP mode (recommended for web applications)
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
+  -e PGTUNER_ALLOWED_HOSTS=localhost,127.0.0.1 \
   -e DATABASE_URI=postgresql://user:pass@host:5432/db \
   dog830228/pgtuner_mcp --mode streamable-http
 
 # Streamable HTTP stateless mode (for serverless)
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
+  -e PGTUNER_ALLOWED_HOSTS=localhost,127.0.0.1 \
   -e DATABASE_URI=postgresql://user:pass@host:5432/db \
   dog830228/pgtuner_mcp --mode streamable-http --stateless
 
 # SSE mode (legacy web applications)
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
+  -e PGTUNER_ALLOWED_HOSTS=localhost,127.0.0.1 \
   -e DATABASE_URI=postgresql://user:pass@host:5432/db \
   dog830228/pgtuner_mcp --mode sse
 
