@@ -1,0 +1,29 @@
+# Keep local state, secrets and VCS metadata out of the build context.
+# `COPY . /app` (Dockerfile.streamable-http) would otherwise bake them into the image.
+.git
+.github
+.gitignore
+
+# virtualenvs / bytecode / caches
+venv
+.venv
+env
+**/__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.egg-info
+build
+dist
+
+# local configuration that may hold credentials
+.env
+.env.*
+*.pem
+*.key
+
+# not needed at runtime
+tests
+docker
+*.log
