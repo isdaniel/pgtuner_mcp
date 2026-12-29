@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: pgtuner_test
-    ports: ["5414:5432"]
+    ports: ["127.0.0.1:5414:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
       interval: 2s
@@ -15,7 +15,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: pgtuner_test
-    ports: ["5415:5432"]
+    ports: ["127.0.0.1:5415:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
       interval: 2s
@@ -26,7 +26,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: pgtuner_test
-    ports: ["5416:5432"]
+    ports: ["127.0.0.1:5416:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
       interval: 2s
@@ -37,7 +37,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: pgtuner_test
-    ports: ["5417:5432"]
+    ports: ["127.0.0.1:5417:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
       interval: 2s
