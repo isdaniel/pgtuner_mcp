@@ -9,6 +9,7 @@ from typing import Any
 from mcp.types import TextContent, Tool
 
 from ..services import HypoPGService, IndexAdvisor, SqlDriver
+from ..services.sql_text import comment_text, quote_qualified
 from .toolhandler import ToolHandler
 
 
@@ -183,9 +184,11 @@ class ExplainQueryToolHandler(ToolHandler):
 
     name = "explain_with_indexes"
     title = "Query Plan Analyzer"
-    read_only_hint = True
-    destructive_hint = False
-    idempotent_hint = True
+    # With analyze=true the query is executed (see analyze_query), so this tool
+    # is neither read-only nor harmless in general.
+    read_only_hint = False
+    destructive_hint = True
+    idempotent_hint = False
     open_world_hint = False
     description = """Run EXPLAIN on a query, optionally with hypothetical indexes.
 
@@ -767,7 +770,8 @@ Removing unused indexes can:
             for idx in unused_results[:5]:
                 size = idx.get("size", "unknown")
                 recommendations.append(
-                    f"DROP INDEX {schema_name}.{idx['index_name']}; -- {size}, 0 scans"
+                    f"DROP INDEX {quote_qualified(schema_name, idx['index_name'])}; "
+                    f"-- {comment_text(size)}, 0 scans"
                 )
 
             if include_duplicates:
@@ -776,11 +780,13 @@ Removing unused indexes can:
                         # Recommend dropping the larger one
                         if dup["size1"] > dup["size2"]:
                             recommendations.append(
-                                f"DROP INDEX {schema_name}.{dup['index1']}; -- duplicate of {dup['index2']}"
+                                f"DROP INDEX {quote_qualified(schema_name, dup['index1'])}; "
+                                f"-- duplicate of {comment_text(dup['index2'])}"
                             )
                         else:
                             recommendations.append(
-                                f"DROP INDEX {schema_name}.{dup['index2']}; -- duplicate of {dup['index1']}"
+                                f"DROP INDEX {quote_qualified(schema_name, dup['index2'])}; "
+                                f"-- duplicate of {comment_text(dup['index1'])}"
                             )
 
             output["recommendations"] = recommendations

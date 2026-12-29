@@ -225,8 +225,11 @@ class AnalyzeQueryToolHandler(ToolHandler):
     name = "analyze_query"
     title = "Query Execution Analyzer"
     read_only_hint = False  # EXPLAIN ANALYZE actually executes the query
-    destructive_hint = False  # Read queries are safe, but DML could be destructive
-    idempotent_hint = True
+    # READ ONLY stops writes, not side-effecting functions (pg_terminate_backend,
+    # pg_advisory_lock, dblink_exec ...), so this is not a harmless tool: clients
+    # must not auto-approve it.
+    destructive_hint = True
+    idempotent_hint = False
     open_world_hint = False
     description = """Analyze a SQL query's execution plan and performance characteristics.
 
@@ -237,8 +240,9 @@ Provides analysis of:
 - Buffer usage and I/O statistics
 - Potential performance issues and recommendations
 
-WARNING: This actually executes the query! For SELECT queries this is safe,
-but be careful with INSERT/UPDATE/DELETE - use analyze_only=false for those."""
+WARNING: With analyze=true (the default) this actually executes the query, including
+any side effects of the functions it calls. Statements run in a READ ONLY transaction
+that is rolled back, so writes fail, but use analyze=false to only plan the query."""
 
     def __init__(self, sql_driver: SqlDriver):
         self.sql_driver = sql_driver

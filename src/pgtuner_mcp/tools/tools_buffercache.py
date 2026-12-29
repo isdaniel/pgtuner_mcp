@@ -12,6 +12,7 @@ from pgtuner_mcp.services.sql_driver import (
     check_extension_installed,
     get_postgres_version,
 )
+from pgtuner_mcp.services.sql_text import quote_ident, quote_qualified
 from pgtuner_mcp.tools.toolhandler import ToolHandler
 
 _TOP_N_HARD_CAP = 100
@@ -227,8 +228,9 @@ class AnalyzeToastStorageHandler(ToolHandler):
                             and compression != "lz4"
                             and (t.get("toast_size_mb") or 0) > 10):
                         rec = (
-                            f'Consider ALTER TABLE "{t["schema"]}"."{t["table_name"]}" '
-                            f'ALTER COLUMN "{c["name"]}" SET COMPRESSION lz4;'
+                            f"Consider ALTER TABLE "
+                            f"{quote_qualified(t['schema'], t['table_name'], always=True)} "
+                            f"ALTER COLUMN {quote_ident(c['name'], always=True)} SET COMPRESSION lz4;"
                         )
                         recs.append(rec)
                     col_payload.append({
